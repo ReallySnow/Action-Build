@@ -360,30 +360,121 @@ def find_manifest_tools(projects, workspace, tool):
     return ""
 
 
-def find_rustc(projects, workspace, expected):
+
+def find_rustc(projects, workspace, version, expected):
     candidates = []
 
     for project in projects:
         if classify_project(project) != "rustc":
             continue
 
-        candidates.append(project)
+        identity = (
+            project["name"] + "/" + project["path"]
+        ).lower().replace("\\", "/")
 
-    candidates.sort(
-        key=lambda item: (
-            0 if "rust-toolchain" in (
-                item["name"] + "/" + item["path"]
-            ).lower() else 1,
-            item["path"],
-        )
-    )
+        candidates.append((
+            0 if re.search(r"(^|/)prebuilts/rust(?:/|$)", identity) else 1,
+            project["path"],
+            project,
+        ))
 
-    for project in candidates:
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    for _, _, project in candidates:
         roots = get_project_roots(project, workspace)
 
-        for binary in find_executables(roots, "rustc"):
+        if not roots:
+            continue
+
+        binaries = []
+        seen = set()
+
+        def add_binary(binary):
+            try:
+                if (
+                    binary.is_file()
+                    and os.access(binary, os.X_OK)
+                ):
+                    resolved = binary.resolve()
+
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        binaries.append(binary)
+            except OSError:
+                pass
+
+        version_pattern = re.compile(
+            rf"^{re.escape(version)}(?:\.p\d+)?$"
+        )
+
+        for root in roots:
+            for platform in ("linux-x86",):
+                platform_root = root / platform
+
+                if not platform_root.is_dir():
+                    continue
+
+                version_dirs = sorted(
+                    (
+                        path for path in platform_root.iterdir()
+                        if path.is_dir()
+                        and version_pattern.fullmatch(path.name)
+                    ),
+                    key=lambda path: (
+                        0 if re.search(r"\.p\d+$", path.name) else 1,
+                        path.name,
+                    ),
+                )
+
+                for version_dir in version_dirs:
+                    add_binary(version_dir / "bin" / "rustc")
+
+        for root in roots:
+            binaries.extend(
+                binary for binary in find_executables(
+                    [root], "rustc"
+                )
+                if binary.resolve() not in seen
+            )
+            seen.update(binary.resolve() for binary in binaries)
+
+        def rust_priority(binary):
+            relative = binary.relative_to(
+                (workspace / project["path"]).resolve()
+            ).as_posix()
+
+            if re.search(
+                r"/linux-x86/[^/]+\.p\d+/bin/rustc$",
+                relative,
+            ):
+                return 0
+
+            if re.search(
+                r"/linux-x86/[^/]+/bin/rustc$",
+                relative,
+            ):
+                return 1
+
+            if re.search(
+                r"/[^/]+\.p\d+/bin/rustc$",
+                relative,
+            ):
+                return 2
+
+            if re.search(
+                r"/[^/]+/bin/rustc$",
+                relative,
+            ):
+                return 3
+
+            return 4
+
+        binaries.sort(key=rust_priority)
+
+        for binary in binaries:
             if not rust_version_matches(binary, expected):
                 actual = get_rustc_version(binary)
+
                 log(
                     f"⚠️ Rust version mismatch: {binary} "
                     f"(actual: {actual}, expected: {expected})"
@@ -394,6 +485,8 @@ def find_rustc(projects, workspace, expected):
                 f"✅ rustc found in manifest project: "
                 f"{project['name']} ({project['path']})"
             )
+            log(f"   Binary: {binary}")
+
             return str(binary)
 
     return ""
@@ -523,6 +616,7 @@ def main():
         rustc_bin = find_rustc(
             projects,
             workspace,
+            rust_version,
             expected_rust,
         )
 
